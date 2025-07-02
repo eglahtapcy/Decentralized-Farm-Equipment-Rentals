@@ -8,6 +8,11 @@
 (define-constant ERR_RENTAL_EXPIRED (err u106))
 (define-constant ERR_INVALID_DURATION (err u107))
 (define-constant ERR_EQUIPMENT_ALREADY_EXISTS (err u108))
+(define-constant ERR_REVIEW_ALREADY_EXISTS (err u109))
+(define-constant ERR_CANNOT_REVIEW_OWN_EQUIPMENT (err u110))
+(define-constant ERR_INVALID_RATING (err u111))
+
+(define-data-var next-review-id uint u1)
 
 (define-data-var next-equipment-id uint u1)
 (define-data-var next-rental-id uint u1)
@@ -238,4 +243,90 @@
 
 (define-read-only (get-next-rental-id)
   (var-get next-rental-id)
+)
+
+(define-map equipment-reviews
+  { review-id: uint }
+  {
+    equipment-id: uint,
+    rental-id: uint,
+    reviewer: principal,
+    rating: uint,
+    review-text: (string-ascii 500),
+    block-height: uint
+  }
+)
+
+(define-map rental-reviews
+  { rental-id: uint }
+  { review-id: uint }
+)
+
+(define-map equipment-rating-stats
+  { equipment-id: uint }
+  {
+    total-rating: uint,
+    review-count: uint,
+    average-rating: uint
+  }
+)
+
+(define-public (submit-equipment-review (rental-id uint) (rating uint) (review-text (string-ascii 500)))
+  (let
+    (
+      (rental-data (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (equipment-id (get equipment-id rental-data))
+      (review-id (var-get next-review-id))
+      (current-stats (default-to { total-rating: u0, review-count: u0, average-rating: u0 } 
+                                 (map-get? equipment-rating-stats { equipment-id: equipment-id })))
+      (new-total-rating (+ (get total-rating current-stats) rating))
+      (new-review-count (+ (get review-count current-stats) u1))
+      (new-average-rating (/ new-total-rating new-review-count))
+    )
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (is-eq (get renter rental-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-completed rental-data) ERR_RENTAL_NOT_ACTIVE)
+    (asserts! (not (is-eq (get owner rental-data) tx-sender)) ERR_CANNOT_REVIEW_OWN_EQUIPMENT)
+    (asserts! (is-none (map-get? rental-reviews { rental-id: rental-id })) ERR_REVIEW_ALREADY_EXISTS)
+    (map-set equipment-reviews
+      { review-id: review-id }
+      {
+        equipment-id: equipment-id,
+        rental-id: rental-id,
+        reviewer: tx-sender,
+        rating: rating,
+        review-text: review-text,
+        block-height: stacks-block-height
+      }
+    )
+    (map-set rental-reviews
+      { rental-id: rental-id }
+      { review-id: review-id }
+    )
+    (map-set equipment-rating-stats
+      { equipment-id: equipment-id }
+      {
+        total-rating: new-total-rating,
+        review-count: new-review-count,
+        average-rating: new-average-rating
+      }
+    )
+    (var-set next-review-id (+ review-id u1))
+    (ok review-id)
+  )
+)
+
+(define-read-only (get-equipment-rating-stats (equipment-id uint))
+  (map-get? equipment-rating-stats { equipment-id: equipment-id })
+)
+
+(define-read-only (get-equipment-review (review-id uint))
+  (map-get? equipment-reviews { review-id: review-id })
+)
+
+(define-read-only (get-rental-review (rental-id uint))
+  (match (map-get? rental-reviews { rental-id: rental-id })
+    review-info (map-get? equipment-reviews { review-id: (get review-id review-info) })
+    none
+  )
 )
