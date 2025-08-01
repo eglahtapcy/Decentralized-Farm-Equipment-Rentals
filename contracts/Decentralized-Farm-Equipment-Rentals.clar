@@ -12,6 +12,11 @@
 (define-constant ERR_CANNOT_REVIEW_OWN_EQUIPMENT (err u110))
 (define-constant ERR_INVALID_RATING (err u111))
 
+(define-constant ERR_INVALID_PRICE_DATA (err u200))
+(define-constant ERR_NO_PRICING_DATA (err u201))
+
+(define-data-var next-price-event-id uint u1)
+
 (define-data-var next-review-id uint u1)
 
 (define-data-var next-equipment-id uint u1)
@@ -329,4 +334,105 @@
     review-info (map-get? equipment-reviews { review-id: (get review-id review-info) })
     none
   )
+)
+
+(define-map equipment-demand-metrics
+  { equipment-id: uint }
+  {
+    rental-count-30d: uint,
+    last-rental-block: uint,
+    total-revenue: uint,
+    demand-score: uint
+  }
+)
+
+(define-map seasonal-pricing-data
+  { equipment-type: (string-ascii 50), season-block: uint }
+  {
+    avg-daily-rate: uint,
+    rental-volume: uint,
+    price-trend: uint
+  }
+)
+
+(define-map price-recommendations
+  { equipment-id: uint }
+  {
+    suggested-rate: uint,
+    confidence-score: uint,
+    last-updated: uint,
+    market-factor: uint
+  }
+)
+
+(define-public (update-demand-metrics (equipment-id uint) (rental-cost uint))
+  (let
+    (
+      (current-metrics (default-to 
+        { rental-count-30d: u0, last-rental-block: u0, total-revenue: u0, demand-score: u0 }
+        (map-get? equipment-demand-metrics { equipment-id: equipment-id })))
+      (blocks-since-last (- stacks-block-height (get last-rental-block current-metrics)))
+      (new-rental-count (+ (get rental-count-30d current-metrics) u1))
+      (new-total-revenue (+ (get total-revenue current-metrics) rental-cost))
+      (demand-score (calculate-demand-score new-rental-count blocks-since-last))
+    )
+    (map-set equipment-demand-metrics
+      { equipment-id: equipment-id }
+      {
+        rental-count-30d: new-rental-count,
+        last-rental-block: stacks-block-height,
+        total-revenue: new-total-revenue,
+        demand-score: demand-score
+      }
+    )
+    (try! (generate-price-recommendation equipment-id))
+    (ok true)
+  )
+)
+
+(define-private (calculate-demand-score (rental-count uint) (blocks-since-last uint))
+  (let
+    (
+      (frequency-score (if (< (* rental-count u10) u100) (* rental-count u10) u100))
+      (recency-bonus (if (< blocks-since-last u4320) u20 u0))
+      (total-score (+ frequency-score recency-bonus))
+    )
+    (if (< total-score u100) total-score u100)
+  )
+)
+
+(define-private (generate-price-recommendation (equipment-id uint))
+  (let
+    (
+      (equipment-data (unwrap! (map-get? equipment { equipment-id: equipment-id }) ERR_EQUIPMENT_NOT_FOUND))
+      (demand-data (unwrap! (map-get? equipment-demand-metrics { equipment-id: equipment-id }) ERR_NO_PRICING_DATA))
+      (current-rate (get daily-rate equipment-data))
+      (demand-score (get demand-score demand-data))
+      (price-multiplier (+ u100 (/ demand-score u5)))
+      (suggested-rate (/ (* current-rate price-multiplier) u100))
+      (confidence-score (if (< (+ demand-score u20) u100) (+ demand-score u20) u100))
+    )
+    (map-set price-recommendations
+      { equipment-id: equipment-id }
+      {
+        suggested-rate: suggested-rate,
+        confidence-score: confidence-score,
+        last-updated: stacks-block-height,
+        market-factor: price-multiplier
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-price-recommendation (equipment-id uint))
+  (map-get? price-recommendations { equipment-id: equipment-id })
+)
+
+(define-read-only (get-demand-metrics (equipment-id uint))
+  (map-get? equipment-demand-metrics { equipment-id: equipment-id })
+)
+
+(define-read-only (get-market-overview (equipment-type (string-ascii 50)))
+  (map-get? seasonal-pricing-data { equipment-type: equipment-type, season-block: (/ stacks-block-height u43200) })
 )
