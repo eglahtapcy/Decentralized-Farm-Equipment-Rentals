@@ -15,6 +15,10 @@
 (define-constant ERR_INVALID_PRICE_DATA (err u200))
 (define-constant ERR_NO_PRICING_DATA (err u201))
 
+(define-constant ERR_INCIDENT_ALREADY_REPORTED (err u300))
+(define-constant ERR_INVALID_SEVERITY (err u301))
+(define-constant ERR_MAINTENANCE_NOT_FOUND (err u302))
+
 (define-data-var next-price-event-id uint u1)
 
 (define-data-var next-review-id uint u1)
@@ -435,4 +439,113 @@
 
 (define-read-only (get-market-overview (equipment-type (string-ascii 50)))
   (map-get? seasonal-pricing-data { equipment-type: equipment-type, season-block: (/ stacks-block-height u43200) })
+)
+
+(define-data-var next-incident-id uint u1)
+
+(define-map equipment-incidents
+  { incident-id: uint }
+  {
+    equipment-id: uint,
+    rental-id: uint,
+    reporter: principal,
+    incident-type: (string-ascii 50),
+    severity: uint,
+    description: (string-ascii 500),
+    reported-block: uint,
+    is-resolved: bool,
+    resolution-notes: (optional (string-ascii 300))
+  }
+)
+
+(define-map equipment-maintenance-log
+  { equipment-id: uint, incident-id: uint }
+  { exists: bool }
+)
+
+(define-map equipment-condition-score
+  { equipment-id: uint }
+  {
+    current-score: uint,
+    total-incidents: uint,
+    last-inspection: uint
+  }
+)
+
+(define-public (report-equipment-incident (equipment-id uint) (rental-id uint) (incident-type (string-ascii 50)) (severity uint) (description (string-ascii 500)))
+  (let
+    (
+      (incident-id (var-get next-incident-id))
+      (rental-data (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+    )
+    (asserts! (and (>= severity u1) (<= severity u5)) ERR_INVALID_SEVERITY)
+    (asserts! (or (is-eq (get renter rental-data) tx-sender) (is-eq (get owner rental-data) tx-sender)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get equipment-id rental-data) equipment-id) ERR_EQUIPMENT_NOT_FOUND)
+    (map-set equipment-incidents
+      { incident-id: incident-id }
+      {
+        equipment-id: equipment-id,
+        rental-id: rental-id,
+        reporter: tx-sender,
+        incident-type: incident-type,
+        severity: severity,
+        description: description,
+        reported-block: stacks-block-height,
+        is-resolved: false,
+        resolution-notes: none
+      }
+    )
+    (map-set equipment-maintenance-log
+      { equipment-id: equipment-id, incident-id: incident-id }
+      { exists: true }
+    )
+    (update-equipment-condition equipment-id severity)
+    (var-set next-incident-id (+ incident-id u1))
+    (ok incident-id)
+  )
+)
+
+(define-public (resolve-incident (incident-id uint) (resolution-notes (string-ascii 300)))
+  (let
+    (
+      (incident-data (unwrap! (map-get? equipment-incidents { incident-id: incident-id }) ERR_MAINTENANCE_NOT_FOUND))
+    )
+    (asserts! (is-eq (get reporter incident-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (map-set equipment-incidents
+      { incident-id: incident-id }
+      (merge incident-data { is-resolved: true, resolution-notes: (some resolution-notes) })
+    )
+    (ok true)
+  )
+)
+
+(define-private (update-equipment-condition (equipment-id uint) (severity uint))
+  (let
+    (
+      (current-condition (default-to { current-score: u100, total-incidents: u0, last-inspection: u0 } 
+                                    (map-get? equipment-condition-score { equipment-id: equipment-id })))
+      (score-reduction (* severity u5))
+      (new-score (if (>= (get current-score current-condition) score-reduction) 
+                     (- (get current-score current-condition) score-reduction) 
+                     u0))
+      (new-incident-count (+ (get total-incidents current-condition) u1))
+    )
+    (map-set equipment-condition-score
+      { equipment-id: equipment-id }
+      {
+        current-score: new-score,
+        total-incidents: new-incident-count,
+        last-inspection: stacks-block-height
+      }
+    )
+    true
+  )
+)
+
+(define-read-only (get-equipment-incident (incident-id uint))
+  (map-get? equipment-incidents { incident-id: incident-id })
+)
+
+(define-read-only (get-equipment-condition (equipment-id uint))
+  (map-get? equipment-condition-score { equipment-id: equipment-id })
 )
