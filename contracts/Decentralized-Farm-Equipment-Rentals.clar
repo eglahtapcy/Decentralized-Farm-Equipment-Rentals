@@ -549,3 +549,89 @@
 (define-read-only (get-equipment-condition (equipment-id uint))
   (map-get? equipment-condition-score { equipment-id: equipment-id })
 )
+
+(define-constant ERR_INVALID_LOYALTY_TIER (err u112))
+
+(define-data-var next-loyalty-event-id uint u1)
+
+(define-map renter-owner-loyalty
+  { renter: principal, owner: principal }
+  {
+    total-rentals: uint,
+    total-spent: uint,
+    current-tier: uint,
+    last-rental-block: uint
+  }
+)
+
+(define-map loyalty-tier-config
+  { tier-level: uint }
+  {
+    min-rentals: uint,
+    discount-percentage: uint,
+    tier-name: (string-ascii 20)
+  }
+)
+
+(define-public (configure-loyalty-tier (tier-level uint) (min-rentals uint) (discount-percentage uint) (tier-name (string-ascii 20)))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= discount-percentage u30) ERR_INVALID_LOYALTY_TIER)
+    (map-set loyalty-tier-config
+      { tier-level: tier-level }
+      {
+        min-rentals: min-rentals,
+        discount-percentage: discount-percentage,
+        tier-name: tier-name
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (record-loyalty-rental (owner principal) (rental-cost uint))
+  (let
+    (
+      (current-loyalty (default-to 
+        { total-rentals: u0, total-spent: u0, current-tier: u0, last-rental-block: u0 }
+        (map-get? renter-owner-loyalty { renter: tx-sender, owner: owner })))
+      (new-rental-count (+ (get total-rentals current-loyalty) u1))
+      (new-total-spent (+ (get total-spent current-loyalty) rental-cost))
+      (new-tier (determine-loyalty-tier new-rental-count))
+    )
+    (map-set renter-owner-loyalty
+      { renter: tx-sender, owner: owner }
+      {
+        total-rentals: new-rental-count,
+        total-spent: new-total-spent,
+        current-tier: new-tier,
+        last-rental-block: stacks-block-height
+      }
+    )
+    (ok new-tier)
+  )
+)
+
+(define-private (determine-loyalty-tier (rental-count uint))
+  (if (>= rental-count u10) u3
+    (if (>= rental-count u5) u2
+      (if (>= rental-count u2) u1 u0)))
+)
+
+(define-read-only (get-loyalty-discount (renter principal) (owner principal) (base-rate uint))
+  (let
+    (
+      (loyalty-data (map-get? renter-owner-loyalty { renter: renter, owner: owner }))
+    )
+    (match loyalty-data
+      data (let ((tier (get current-tier data)))
+        (match (map-get? loyalty-tier-config { tier-level: tier })
+          tier-info (ok (/ (* base-rate (get discount-percentage tier-info)) u100))
+          (ok u0)))
+      (ok u0))
+  )
+)
+
+(define-read-only (get-loyalty-status (renter principal) (owner principal))
+  (map-get? renter-owner-loyalty { renter: renter, owner: owner })
+)
