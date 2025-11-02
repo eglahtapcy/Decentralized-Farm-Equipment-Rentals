@@ -19,6 +19,13 @@
 (define-constant ERR_INVALID_SEVERITY (err u301))
 (define-constant ERR_MAINTENANCE_NOT_FOUND (err u302))
 
+(define-constant ERR_ALREADY_IN_QUEUE (err u400))
+(define-constant ERR_QUEUE_NOT_FOUND (err u401))
+(define-constant ERR_QUEUE_EMPTY (err u402))
+(define-constant ERR_NOT_IN_QUEUE (err u403))
+
+(define-data-var next-queue-entry-id uint u1)
+
 (define-data-var next-price-event-id uint u1)
 
 (define-data-var next-review-id uint u1)
@@ -634,4 +641,95 @@
 
 (define-read-only (get-loyalty-status (renter principal) (owner principal))
   (map-get? renter-owner-loyalty { renter: renter, owner: owner })
+)
+
+(define-map equipment-waitlist-queue
+  { equipment-id: uint, position: uint }
+  {
+    entry-id: uint,
+    renter: principal,
+    desired-duration: uint,
+    max-price: uint,
+    joined-block: uint,
+    is-active: bool
+  }
+)
+
+(define-map queue-membership
+  { renter: principal, equipment-id: uint }
+  { position: uint }
+)
+
+(define-map queue-metadata
+  { equipment-id: uint }
+  {
+    queue-length: uint,
+    next-position: uint
+  }
+)
+
+(define-public (join-equipment-queue (equipment-id uint) (desired-duration uint) (max-price uint))
+  (let
+    (
+      (equipment-data (unwrap! (map-get? equipment { equipment-id: equipment-id }) ERR_EQUIPMENT_NOT_FOUND))
+      (entry-id (var-get next-queue-entry-id))
+      (queue-meta (default-to { queue-length: u0, next-position: u0 } 
+                              (map-get? queue-metadata { equipment-id: equipment-id })))
+      (new-position (get next-position queue-meta))
+    )
+    (asserts! (is-none (map-get? queue-membership { renter: tx-sender, equipment-id: equipment-id })) ERR_ALREADY_IN_QUEUE)
+    (asserts! (> desired-duration u0) ERR_INVALID_DURATION)
+    (map-set equipment-waitlist-queue
+      { equipment-id: equipment-id, position: new-position }
+      {
+        entry-id: entry-id,
+        renter: tx-sender,
+        desired-duration: desired-duration,
+        max-price: max-price,
+        joined-block: stacks-block-height,
+        is-active: true
+      }
+    )
+    (map-set queue-membership
+      { renter: tx-sender, equipment-id: equipment-id }
+      { position: new-position }
+    )
+    (map-set queue-metadata
+      { equipment-id: equipment-id }
+      { queue-length: (+ (get queue-length queue-meta) u1), next-position: (+ new-position u1) }
+    )
+    (var-set next-queue-entry-id (+ entry-id u1))
+    (ok new-position)
+  )
+)
+
+(define-public (leave-equipment-queue (equipment-id uint))
+  (let
+    (
+      (membership (unwrap! (map-get? queue-membership { renter: tx-sender, equipment-id: equipment-id }) ERR_NOT_IN_QUEUE))
+      (position (get position membership))
+      (queue-entry (unwrap! (map-get? equipment-waitlist-queue { equipment-id: equipment-id, position: position }) ERR_QUEUE_NOT_FOUND))
+    )
+    (map-set equipment-waitlist-queue
+      { equipment-id: equipment-id, position: position }
+      (merge queue-entry { is-active: false })
+    )
+    (map-delete queue-membership { renter: tx-sender, equipment-id: equipment-id })
+    (ok true)
+  )
+)
+
+(define-read-only (get-queue-position (renter principal) (equipment-id uint))
+  (map-get? queue-membership { renter: renter, equipment-id: equipment-id })
+)
+
+(define-read-only (get-queue-length (equipment-id uint))
+  (match (map-get? queue-metadata { equipment-id: equipment-id })
+    meta (ok (get queue-length meta))
+    (ok u0)
+  )
+)
+
+(define-read-only (peek-next-in-queue (equipment-id uint))
+  (map-get? equipment-waitlist-queue { equipment-id: equipment-id, position: u0 })
 )
